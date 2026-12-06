@@ -2486,7 +2486,7 @@ impl Ga10xGsp {
             .map_err(|e| (e, e != ETIMEDOUT && e != E2BIG && e != EFAULT))?;
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         loop {
-            match self.drain_gmc(function, seq, end, false) {
+            match self.drain_gmc(function, seq, end, &mut 0) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => return Err((e, true)),
@@ -4100,16 +4100,14 @@ impl Ga10xGsp {
 
     /// `_kgspRpcDrainEvents` / `_kgspRpcDrainOneEvent`: handles records until the queue is empty or `end` (ns) has
     /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
-    /// function or a GMCAPI command ID (`u32::MAX`: none). With `suspend_cond`, the processor-suspended condition of
-    /// `kgspWaitForProcessorSuspend` is checked after each GMCAPI event, as `_kgspRpcDrainOneEvent` does with its
-    /// condition, and ends the drain with `Ok(true)`.
+    /// function or a GMCAPI command ID (`u32::MAX`: none). `records` counts the status records taken from the queue.
     #[inline(never)]
     fn drain_gmc(
         &mut self,
         expected: u32,
         seq: u32,
         end: u64,
-        suspend_cond: bool,
+        records: &mut u32,
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
@@ -4119,16 +4117,12 @@ impl Ga10xGsp {
             let Some(t) = self.recv_gmc()? else {
                 return Ok(false);
             };
+            *records = records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
-                StatusRecord::GmcEvent { command, size } => {
-                    self.gmc_event_gmc(command, size)?;
-                    if suspend_cond && self.frd(GSP, 0x040) & 0x8000_0000 != 0 {
-                        return Ok(true);
-                    }
-                }
+                StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)
                 }
@@ -4537,7 +4531,7 @@ impl Ga10xGsp {
                 nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT,
                 seq,
                 end,
-                false,
+                &mut 0,
             ) {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -4680,13 +4674,17 @@ impl Ga10xGsp {
                 0,
             ),
         }
-        // gpuRpcConditionWait -> kgspRecvPoll: each round drains the status queue first (the condition is also
-        // checked after each GMCAPI event), then checks the condition: GSP-RM that posts EXEC_HS_BINARY and
-        // suspends to wait for it sets the same mailbox bit, and must get its binary run first.
+        // gpuRpcConditionWait -> kgspRecvPoll: each round drains the status queue, then checks the condition. GSP-RM
+        // that posts EXEC_HS_BINARY and suspends to wait for it sets the same mailbox bit, and must get its binary run
+        // first. GSP-RM posts its events before it sets the bit, so the bit is sampled before the drain, and the wait
+        // ends only when it was set before a drain that found the queue empty: every event posted before the bit has
+        // then been handled, and none of them (an HS binary run) has woken GSP-RM again since the sample.
         let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
         loop {
-            let mut met = match self.drain_gmc(u32::MAX, 0, end, true) {
-                Ok(m) => m,
+            let suspended = self.frd(GSP, 0x040) & 0x8000_0000 != 0;
+            let mut records = 0u32;
+            match self.drain_gmc(u32::MAX, 0, end, &mut records) {
+                Ok(_) => {}
                 Err(e) => {
                     self.error(
                         b"gmc: status queue failed while unloading (error)\0",
@@ -4698,8 +4696,7 @@ impl Ga10xGsp {
                     break;
                 }
             };
-            met = met || self.frd(GSP, 0x040) & 0x8000_0000 != 0;
-            if met {
+            if suspended && records == 0 {
                 self.note(
                     b"gmc: GSP-RM suspended (mailbox0)\0",
                     u64::from(self.frd(GSP, 0x040)),
