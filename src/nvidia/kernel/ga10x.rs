@@ -70,9 +70,12 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// and DMA confirmed stopped, nothing left to restore, e.g. for suspend or RTD3) is re-armed, so the open after resume
 /// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before `ga10x_gsp::boot`). Other GPUs keep their own attempt. Each entry is [`gmc_key`] of a GPU that was tried (0: free): its PCI
 /// address and its PCIe device serial number, so another card later found at the same address is a GPU of its own
-/// (a card without a serial number cannot be told apart and stays refused). The slot quarantine is separate and is
-/// not touched here.
-static GMC_TRIED: [AtomicU64; MAX_GPUS] = [const { AtomicU64::new(0) }; MAX_GPUS];
+/// (a card without a serial number cannot be told apart and stays refused). An address holds one entry: a different
+/// card found there replaces the previous card's entry, since that card was physically removed (a logical remove and
+/// rescan of the same card keeps its serial number, and so its refusal). The table only fills when more addresses
+/// than [`GMC_TRIED_ENTRIES`] had a failed boot. The slot quarantine is separate and is not touched here.
+static GMC_TRIED: [AtomicU64; GMC_TRIED_ENTRIES] = [const { AtomicU64::new(0) }; GMC_TRIED_ENTRIES];
+const GMC_TRIED_ENTRIES: usize = 32;
 
 /// `gpu_id + 1` in the high half (never 0), the device serial number folded into the low half.
 fn gmc_key(gpu_id: u32, dsn: u64) -> u64 {
@@ -86,7 +89,18 @@ fn gmc_tried_before(gpu_id: u32, dsn: u64) -> bool {
     if GMC_TRIED.iter().any(|t| t.load(Ordering::Acquire) == key) {
         return true;
     }
-    // rmapi_node serializes boots under its lock; the CAS keeps one entry per GPU even so
+    // rmapi_node serializes boots under its lock; the CAS keeps one entry per GPU even so. The entry of another card
+    // at this address is taken over first, then a free one.
+    for t in GMC_TRIED.iter() {
+        let v = t.load(Ordering::Acquire);
+        if v >> 32 == key >> 32 {
+            match t.compare_exchange(v, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return false,
+                Err(w) if w == key => return true,
+                Err(_) => {}
+            }
+        }
+    }
     for t in GMC_TRIED.iter() {
         match t.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => return false,
