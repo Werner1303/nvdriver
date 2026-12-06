@@ -97,14 +97,12 @@ fn gmc_tried_before(gpu_id: u32, dsn: u64) -> bool {
     true
 }
 
-/// A clean stop of `gpu_id`'s GMCAPI GSP-RM (see [`GMC_TRIED`]): its next open may boot it again.
-fn gmc_rearm(gpu_id: u32) {
-    let high = u64::from(gpu_id) + 1;
+/// A clean stop of the GMCAPI GSP-RM of the card at `gpu_id` with serial number `dsn` (see [`GMC_TRIED`]): its next
+/// open may boot it again. Only that card's entry is cleared; another card's failed attempt at the same address stays.
+fn gmc_rearm(gpu_id: u32, dsn: u64) {
+    let key = gmc_key(gpu_id, dsn);
     for t in GMC_TRIED.iter() {
-        let v = t.load(Ordering::Acquire);
-        if v >> 32 == high {
-            let _ = t.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
+        let _ = t.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -1743,7 +1741,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         Err((e, dma_leaked, pending_hbm)) => {
             if !firmware_started {
                 // out of memory before GSP-RM was touched: not an attempt, the next open may boot it
-                gmc_rearm(gpu_id);
+                gmc_rearm(gpu_id, cur_dsn);
             }
             let quarantine = dma_leaked || pending_hbm != 0;
             slot.pci_token
@@ -1847,7 +1845,7 @@ pub(crate) fn end(gpu_id: u32) {
             let quarantine = dma_leaked || pending_hbm != 0;
             if gmc && stopped && !quarantine {
                 // GSP-RM confirmed stopped after a successful boot: the next open boots it again
-                gmc_rearm(gpu_id);
+                gmc_rearm(gpu_id, s.dsn.load(Ordering::Relaxed));
                 if !pci_raw.is_null() {
                     ga10x_gsp::note(
                         pci_raw,
