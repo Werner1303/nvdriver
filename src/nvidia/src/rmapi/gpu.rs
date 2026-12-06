@@ -9072,11 +9072,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             rc
                         }
                     }
-                } else if self.engine.has_engine() {
-                    // Live hardware/GSP engines must attach the real GSP RUSD telemetry
-                    // backing rather than fabricating private synthetic pages.
-                    status::NOT_SUPPORTED
                 } else {
+                    // No engine registers a GSP RUSD backing yet: fall back to a private
+                    // zeroed shared-data page (pre-#702 behaviour) so stock libcuda can
+                    // allocate 0x00de and cuInit succeeds.
                     let mut synth = [0u8; memory::PARAMS];
                     put(&mut synth, 0, 0x4e56_5253);
                     put(&mut synth, 24, 0x2a00_0000);
@@ -9116,7 +9115,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         .request_user_shared_data_poll(gpu_id, union_mask);
                     if poll_st == status::OK {
                         self.clear_rusd_poll_pending(gpu_id);
-                    } else if initial_mask != 0 {
+                    } else if initial_mask != 0 && poll_st != status::NOT_SUPPORTED {
                         self.set_rusd_poll_pending(gpu_id);
                         self.remove_user_shared_data_poll(object.client, object.handle);
                         if let Some(mem) = self.classes.memory.remove(object.client, object.handle)

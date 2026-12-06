@@ -12612,9 +12612,9 @@ mod pr10_tests {
         );
         assert!(node.classes.memory.find(cl, 0x4012).is_none());
 
-        // R2-T13: CLASS_USER_SHARED_DATA (`0x00de`) with zero initial mask fails closed on an
-        // active engine when `user_shared_data_backing` is `None`, while succeeding with synthetic
-        // pages on `NoEngine`.
+        // R2-T13: CLASS_USER_SHARED_DATA (`0x00de`) with zero initial mask falls back to a
+        // private zeroed page on an active engine when `user_shared_data_backing` is `None`
+        // (stock libcuda's cuInit allocates it unconditionally), and on `NoEngine`.
         let mut rusd_p = [0u8; 8];
         assert_eq!(
             alloc_with(
@@ -12628,9 +12628,9 @@ mod pr10_tests {
                 memory::CLASS_USER_SHARED_DATA,
                 &mut rusd_p,
             ),
-            status::NOT_SUPPORTED.0
+            0
         );
-        assert!(node.classes.memory.find(cl, 0xde10).is_none());
+        assert!(node.classes.memory.find(cl, 0xde10).is_some());
         let mut no_eng = NoEngine;
         assert_eq!(
             alloc_with(
