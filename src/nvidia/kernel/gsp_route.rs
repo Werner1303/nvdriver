@@ -833,7 +833,9 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
     }
 }
 
-/// An inline info-list control to GSP-RM, its reply completed by [`answer_cpu_rm_entries`].
+/// An inline info-list control to GSP-RM, its reply completed by [`answer_cpu_rm_entries`]. A success whose reply
+/// does not carry the whole parameter block is answered with `NV_ERR_INVALID_STATE`: `v2` then still holds the
+/// request, and its data fields would go back to the caller as GSP-RM's answer.
 fn info_v2(
     g: &mut Ga10xGpu,
     client: u32,
@@ -841,7 +843,11 @@ fn info_v2(
     cmd: u32,
     v2: &mut [u8],
 ) -> Result<u32, i32> {
-    let r = g.rm_control(client, object, cmd, v2);
+    let r = match g.rm_control_with_copyback(client, object, cmd, v2) {
+        Ok((0, false)) => Ok(ST_INVALID_STATE),
+        Ok((st, _)) => Ok(st),
+        Err(e) => Err(e),
+    };
     if r == Ok(0) {
         answer_cpu_rm_entries(g, cmd, v2);
     }
