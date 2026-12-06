@@ -561,6 +561,20 @@ fn incomplete_status_record_stays_queued_until_whole() {
         }),
         0
     );
+    // msgqRxLink links only behind the CPU's own command queue
+    assert_eq!(
+        cpu.tx_create(
+            &mut regs,
+            size,
+            0x1000,
+            4,
+            12,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
+        0
+    );
     let hdr = TxHeader::from_bytes(&st.b).unwrap();
     assert_eq!(cpu.rx_link(&mut regs, &hdr, size, 0x1000, head, tail), 0);
     let payload = 0x2000u32;
@@ -639,6 +653,20 @@ fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
             b[..TX_HEADER_BYTES].copy_from_slice(h);
             true
         }),
+        0
+    );
+    // msgqRxLink links only behind the CPU's own command queue
+    assert_eq!(
+        cpu.tx_create(
+            &mut regs,
+            size,
+            0x1000,
+            4,
+            12,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
         0
     );
     let hdr = TxHeader::from_bytes(&st.b).unwrap();
