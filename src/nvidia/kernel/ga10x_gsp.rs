@@ -1476,6 +1476,10 @@ impl Ga10xGsp {
         res
     }
     pub(crate) fn booted_driver_version(&self) -> &'static [u8] {
+        // a driver profile (ga10x_gsp_rm) boots that release's GSP-RM and presents its interface
+        if self.gmc {
+            return nv_rs_core::rmapi::abi::identity(nv_rs_core::rmapi::abi::Abi::Gmc).driver_version;
+        }
         match self.release {
             nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07 => b"580.196.07",
             _ => b"580.178.04",
