@@ -2493,6 +2493,8 @@ impl Ga10xGsp {
         if tx_len + RPC_HEADER_BYTES > max {
             return Err((E2BIG, false));
         }
+        // before the request is staged: the drain below uses the same element scratch
+        self.gmc_head_settled().map_err(|e| (e, false))?;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
@@ -4124,7 +4126,10 @@ impl Ga10xGsp {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Record(t))
             }
-            Ok(msgq_gmc::Received::Empty) => Ok(GmcRx::Empty),
+            Ok(msgq_gmc::Received::Empty) => {
+                self.gmc_rx_stalls = 0;
+                Ok(GmcRx::Empty)
+            }
             Ok(msgq_gmc::Received::Incomplete) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
                 if self.gmc_rx_stalls == 0 {
@@ -4167,6 +4172,38 @@ impl Ga10xGsp {
                 );
                 Err(EIO)
             }
+        }
+    }
+
+    /// Before an RM RPC is published: a status queue head that stayed unreadable or incomplete through the deferred
+    /// passes ([`GMC_RX_STALL_RETRIES`]) is drained for up to one receive poll timeout. When it still yields no record
+    /// and no empty queue, the transport is taken out of service (`ENODEV`, nothing published), so callers do not
+    /// publish behind it and wait out their RPC deadline one after another under the RM lock.
+    #[cold]
+    #[inline(never)]
+    fn gmc_head_settled(&mut self) -> Result<(), i32> {
+        if self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
+            return Ok(());
+        }
+        let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
+        loop {
+            let mut out = DrainOut::default();
+            let r = self.drain_gmc(u32::MAX, 0, end, &mut out);
+            if r.is_ok() && (out.records > 0 || out.empty) {
+                return Ok(());
+            }
+            if r.is_err() || now_ns() > end {
+                self.error(
+                    b"gmc: status queue head stays unreadable or incomplete: GSP-RM transport stopped (stalls)\0",
+                    u64::from(self.gmc_rx_stalls),
+                    0,
+                    0,
+                    0,
+                );
+                self.running = false;
+                return Err(ENODEV);
+            }
+            sleep_us(100);
         }
     }
 
