@@ -2407,7 +2407,11 @@ impl Ga10xGsp {
                     }
                     drained += 1;
                 }
-                StatusRecord::OversizedGmcEvent { command, size } => self.oversized_gmc_event(command, size),
+                StatusRecord::OversizedGmcEvent { command, size } => {
+                    if self.oversized_gmc_event(command, size).is_err() {
+                        break; // the transport was taken out of service
+                    }
+                }
                 StatusRecord::Awaited | StatusRecord::Ignored => {}
             }
         }
@@ -4198,7 +4202,7 @@ impl Ga10xGsp {
                 StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
-                    self.oversized_gmc_event(command, size)
+                    self.oversized_gmc_event(command, size)?
                 }
                 StatusRecord::Ignored => self.note(
                     b"gmc: status record of another NVDM type dropped (type)\0",
@@ -4212,9 +4216,9 @@ impl Ga10xGsp {
     }
 
     /// A GMCAPI event whose header declares more data than its record holds (`StatusRecord::OversizedGmcEvent`):
-    /// logged and not dispatched.
+    /// logged and not dispatched (an `EXEC_HS_BINARY` request stops the transport, see [`Self::refused_gmc_event`]).
     #[cold]
-    fn oversized_gmc_event(&mut self, command: u32, size: u32) {
+    fn oversized_gmc_event(&mut self, command: u32, size: u32) -> Result<(), i32> {
         self.error(
             b"gmc: GMCAPI event larger than its record dropped (command, size)\0",
             u64::from(command),
@@ -4222,6 +4226,28 @@ impl Ga10xGsp {
             0,
             0,
         );
+        self.refused_gmc_event(command)
+    }
+
+    /// A GMCAPI event refused before dispatch. A notification is only dropped. An `EXEC_HS_BINARY` request is one
+    /// GSP-RM may sit suspended on, waiting for the binary to run; dropping it would leave the queue empty with the
+    /// firmware still waiting, and later RPCs would time out under the RM lock. Its payload is not executed, and the
+    /// transport stops as when the binary's execution fails.
+    #[cold]
+    fn refused_gmc_event(&mut self, command: u32) -> Result<(), i32> {
+        if command != nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY {
+            return Ok(());
+        }
+        self.error(
+            b"gmc: EXEC_HS_BINARY request refused: GSP-RM transport stopped (GSP mailbox0, SEC2 mailbox0)\0",
+            u64::from(self.frd(GSP, 0x040)),
+            u64::from(self.frd(SEC2, 0x040)),
+            0,
+            0,
+        );
+        self.dump(b"gmc: EXEC_HS_BINARY\0");
+        self.running = false;
+        Err(ENODEV)
     }
 
     /// An RM RPC event (`_kgspProcessRpcEvent`): the RPC header and payload are moved to the start of the element
@@ -4278,7 +4304,7 @@ impl Ga10xGsp {
                 room as u64,
                 0,
             );
-            return Ok(());
+            return self.refused_gmc_event(command);
         }
         let data = &elem[ELEM_GMC_DATA..ELEM_GMC_DATA + size as usize];
         match gsp_gmc::check_gmc_event(command, data) {
@@ -4320,13 +4346,16 @@ impl Ga10xGsp {
                 0,
                 0,
             ),
-            Err(s) => self.error(
-                b"gmc: GMCAPI event refused (command, NV_STATUS, size)\0",
-                u64::from(command),
-                u64::from(s),
-                u64::from(size),
-                0,
-            ),
+            Err(s) => {
+                self.error(
+                    b"gmc: GMCAPI event refused (command, NV_STATUS, size)\0",
+                    u64::from(command),
+                    u64::from(s),
+                    u64::from(size),
+                    0,
+                );
+                return self.refused_gmc_event(command);
+            }
         }
         Ok(())
     }
