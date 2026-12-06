@@ -161,8 +161,9 @@ const LOGS_GMC: [(&[u8], u64); 8] = [
 /// `GspStatusQueueInit`: `msgqRxLink` is retried for 4 s.
 const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// 615: deferred event passes (`nv_rs_rmapi_engine_events_later`, about 1 ms apart) that still retry a status record
-/// whose shared-memory read failed; later passes wait for an interrupt or an RPC wait to read the queue again.
-const GMC_RX_MEM_RETRIES: u8 = 8;
+/// that could not be read (its shared-memory read failed, or GSP has not published all of its elements yet); later
+/// passes wait for an interrupt or an RPC wait to read the queue again.
+const GMC_RX_STALL_RETRIES: u8 = 8;
 /// `GPU_TIMEOUT_DEFAULT` for the falcon waits.
 const GPU_TIMEOUT_US: u64 = 4_000_000;
 /// `kgspRecvPoll` without a slow RPC: 1.5 times the default timeout (`gpuRpcConditionWait` in `GSP_SUSPEND`).
@@ -658,8 +659,9 @@ pub(crate) struct Ga10xGsp {
     ucodes_len: u64,
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
     mq: msgq_gmc::Msgq,
-    /// 615: status-queue reads that failed with `QueueError::Memory` since the last record read (the first is logged).
-    gmc_rx_mem_failures: u8,
+    /// 615: status-queue reads since the last record read that left the head record queued (a failed shared-memory
+    /// read, a record not yet published whole, or a failed retirement); the first of a run is logged.
+    gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
 }
@@ -2390,7 +2392,7 @@ impl Ga10xGsp {
             }
         }
         // a record that cannot be read is retried by a few deferred passes, not every millisecond for ever
-        if self.has_pending_msgq() && self.gmc_rx_mem_failures < GMC_RX_MEM_RETRIES {
+        if self.has_pending_msgq() && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
@@ -4057,7 +4059,9 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `GspMsgQueueReceiveStatus` into the element scratch: `Ok(Some(nvdm type))`, `Ok(None)` when empty.
+    /// `GspMsgQueueReceiveStatus` into the element scratch: `Ok(Some(nvdm type))`, `Ok(None)` when empty or when the
+    /// head record is not yet published whole (`msgq_gmc::peek_status`: left queued, read once complete, so the
+    /// reference's retirement of a record's declared elements never passes ones it did not read).
     #[inline(never)]
     fn recv_gmc(&mut self) -> Result<Option<u8>, i32> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
@@ -4068,10 +4072,30 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status(&mut self.mq, &mut BarRegs(self.regs), &mut mem, elem);
+        let r = match msgq_gmc::peek_status(&mut self.mq, &mut BarRegs(self.regs), &mut mem) {
+            Ok(msgq_gmc::StatusPeek::Empty) => return Ok(None),
+            Ok(msgq_gmc::StatusPeek::Incomplete) => {
+                // counted against the deferred passes, so a record GSP never completes does not keep them going
+                if self.gmc_rx_stalls == 0 {
+                    self.note(
+                        b"gmc: status queue: head record not yet published whole (not logged again until a read)\0",
+                        0,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
+                return Ok(None);
+            }
+            Ok(msgq_gmc::StatusPeek::Ready) => {
+                msgq_gmc::receive_status(&mut self.mq, &mut BarRegs(self.regs), &mut mem, elem)
+            }
+            Err(e) => Err(e),
+        };
         if r == Err(msgq_gmc::QueueError::Memory) {
             // nothing consumed: the record stays queued. Logged once until a record is read again.
-            if self.gmc_rx_mem_failures == 0 {
+            if self.gmc_rx_stalls == 0 {
                 self.error(
                     b"gmc: status queue: shared memory read failed (not logged again until a read succeeds)\0",
                     0,
@@ -4080,11 +4104,16 @@ impl Ga10xGsp {
                     0,
                 );
             }
-            self.gmc_rx_mem_failures = self.gmc_rx_mem_failures.saturating_add(1);
+            self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
             return Err(EIO);
         }
-        if let Ok(Some(_)) = r {
-            self.gmc_rx_mem_failures = 0;
+        match r {
+            Ok(Some(_)) => self.gmc_rx_stalls = 0,
+            // the retirement failed: the head record may still be queued, so it counts against the deferred passes
+            Err(msgq_gmc::QueueError::Generic) => {
+                self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1)
+            }
+            _ => {}
         }
         r.map_err(|e| {
             self.error(

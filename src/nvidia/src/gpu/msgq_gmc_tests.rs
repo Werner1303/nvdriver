@@ -537,3 +537,82 @@ fn rx_link_refuses_entries_inside_the_peer_header() {
         }
     }
 }
+
+#[test]
+fn incomplete_status_record_stays_queued_until_whole() {
+    // GSP publishes a 3-element record one element at a time: peek_status keeps it queued (no tail write) until all
+    // three are published, then receive_status reads it whole, once
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+    };
+    let size = 0x8000u32;
+    let mut st = Stores {
+        a: Vec::new(),
+        b: std::vec![0u8; size as usize],
+    };
+    let (mut cpu, mut gsp) = (Msgq::new(), Msgq::new());
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    let b = &mut st.b;
+    assert_eq!(
+        gsp.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            b[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    let hdr = TxHeader::from_bytes(&st.b).unwrap();
+    assert_eq!(cpu.rx_link(&mut regs, &hdr, size, 0x1000, head, tail), 0);
+    let payload = 0x2000u32;
+    let total = ELEMENT_HDR_BYTES + payload;
+    assert_eq!(bytes_to_elements(total), 3);
+    let mut rec = std::vec![0u8; 3 * 0x1000];
+    fill(&mut rec, 7);
+    for (i, w) in [MCTP_MAGIC, total, 0xc000_0001, 0x1010_de7e, payload, 0]
+        .into_iter()
+        .enumerate()
+    {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let tail_reg = |r: &LogRegs| r.values[LogRegs::idx(tail)];
+    let tail_before = tail_reg(&regs);
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    assert_eq!(
+        peek_status(&mut cpu, &mut regs, &mut st),
+        Ok(StatusPeek::Empty)
+    );
+    for i in 0..3usize {
+        let off = gsp.tx_write_buffer(&mut regs, 0).unwrap() as usize;
+        st.b[off..off + 0x1000].copy_from_slice(&rec[i * 0x1000..(i + 1) * 0x1000]);
+        assert_eq!(gsp.tx_submit(&mut regs, 1), 0);
+        let want = if i < 2 {
+            StatusPeek::Incomplete
+        } else {
+            StatusPeek::Ready
+        };
+        assert_eq!(
+            peek_status(&mut cpu, &mut regs, &mut st),
+            Ok(want),
+            "element {i}"
+        );
+        assert_eq!(
+            tail_reg(&regs),
+            tail_before,
+            "nothing consumed after element {i}"
+        );
+    }
+    assert_eq!(
+        receive_status(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Some(0x10))
+    );
+    assert_eq!(&staging[0x18..3 * 0x1000], &rec[0x18..]);
+    assert_eq!(tail_reg(&regs), tail_before.wrapping_add(3));
+    assert_eq!(
+        peek_status(&mut cpu, &mut regs, &mut st),
+        Ok(StatusPeek::Empty)
+    );
+    assert_eq!(
+        receive_status(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(None)
+    );
+}
