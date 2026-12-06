@@ -586,9 +586,11 @@ pub(crate) struct Ga10xGsp {
     dma: LinuxDma,
     dma_open: bool,
     bus_master: bool,
-    /// Set once every firmware image is loaded (`gsprm_load`): a failure before it (a firmware file missing or
-    /// refused) started nothing on the GPU's falcons, so it is no boot attempt.
-    firmware_loaded: bool,
+    /// Set in `boot` right before its first step that can start firmware on a falcon (the FSP COT, the FMC
+    /// BootROM handshake, or the AD10x scrubber / FWSEC-FRTS / booter-load): a failure before it (a firmware file
+    /// missing or refused, LibOS / WPR2 / WPR-meta setup) started nothing on the GPU's falcons, so it is no boot
+    /// attempt.
+    launch_reached: bool,
     pub layout: fw::FbLayout,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
     queues: fw::Queues,
@@ -3209,7 +3211,6 @@ impl Ga10xGsp {
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
-        self.firmware_loaded = true;
         self.libos_init()?;
         if !self.gmc {
             // 615: GSP_SET_SYSTEM_INFO and SET_REGISTRY are deprecated; the data goes with GMCAPI GSP_INIT
@@ -3374,6 +3375,9 @@ impl Ga10xGsp {
                 );
             }
         }
+        // from here on every branch may start firmware on a falcon (FSP COT, FMC BootROM, scrubber / FWSEC-FRTS /
+        // booter-load): a failure after this point counts as a boot attempt
+        self.launch_reached = true;
         if fsp::boots_through_fsp(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
@@ -4737,8 +4741,8 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 /// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
 /// remains unrestored. `h` is the zeroed state from [`alloc_state`], allocated by the caller before the boot starts,
 /// so a failed allocation is told apart from a boot that touched the GPU.
-/// The error is `(errno, dma_leaked, pending_hbm_baseline, firmware_loaded)`: `firmware_loaded` false means the boot
-/// stopped before every firmware image was loaded, with nothing started on the falcons.
+/// The error is `(errno, dma_leaked, pending_hbm_baseline, launch_reached)`: `launch_reached` false means the boot
+/// failed before its first step that can start firmware on a falcon, with nothing started there.
 pub(crate) fn boot(
     mut h: Heap<Ga10xGsp>,
     pci: *mut c_void,
@@ -4804,14 +4808,14 @@ pub(crate) fn boot(
     let r = g.init().and_then(|()| g.boot());
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
-        let firmware_loaded = g.firmware_loaded;
+        let launch_reached = g.launch_reached;
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
         if dma_leaked {
             // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
             let _ = h.into_raw();
         }
-        return Err((e, dma_leaked, fini.pending_hbm_baseline, firmware_loaded));
+        return Err((e, dma_leaked, fini.pending_hbm_baseline, launch_reached));
     }
     Ok(h)
 }

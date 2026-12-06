@@ -1658,8 +1658,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         );
         return Err(ga10x_gsp::EOPNOTSUPP);
     }
-    // set once GSP-RM's firmware is loaded: a failure before that (the allocations below, a firmware file missing or
-    // refused) started nothing on the falcons and is no boot attempt
+    // set once the boot reaches its first step that can start firmware on a falcon, or when teardown could not confirm
+    // the falcons stopped: a clean failure before that (the allocations below, a firmware file missing or refused,
+    // LibOS / WPR2 setup) started nothing on the falcons and is no boot attempt
     let mut firmware_started = false;
     let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
@@ -1677,8 +1678,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         };
         g.gsp = match ga10x_gsp::boot(state, pci) {
             Ok(gsp) => gsp.into_raw(),
-            Err((e, dma_leaked, pending_hbm, firmware_loaded)) => {
-                firmware_started = firmware_loaded || dma_leaked || pending_hbm != 0;
+            Err((e, dma_leaked, pending_hbm, launch_reached)) => {
+                firmware_started = launch_reached || dma_leaked || pending_hbm != 0;
                 ga10x_gsp::free(g.scratch);
                 return Err((e, dma_leaked, pending_hbm));
             }
