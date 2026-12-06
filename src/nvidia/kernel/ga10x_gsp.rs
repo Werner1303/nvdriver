@@ -2388,8 +2388,8 @@ impl Ga10xGsp {
         while records < 64 && (self.posted_count as usize) < POSTED_EVENT_RING {
             records += 1;
             let t = match self.recv_gmc() {
-                Ok(Some(t)) => t,
-                Ok(None) | Err(_) => break,
+                Ok(GmcRx::Record(t)) => t,
+                Ok(GmcRx::Empty | GmcRx::Incomplete) | Err(_) => break,
             };
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), 0, u32::MAX) {
@@ -2508,7 +2508,7 @@ impl Ga10xGsp {
             .map_err(|e| (e, e != ETIMEDOUT && e != E2BIG && e != EFAULT))?;
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         loop {
-            match self.drain_gmc(function, seq, end, &mut 0) {
+            match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => return Err((e, true)),
@@ -3952,6 +3952,25 @@ const REGISTRY_GMC: [gsp_gmc::RegEntry<'static>; 3] = [
 /// then the GMCAPI data.
 const ELEM_PAYLOAD: usize = 0x18;
 
+/// What `recv_gmc` found at the head of the status queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GmcRx {
+    /// A record was read into the element scratch: its NVDM type.
+    Record(u8),
+    Empty,
+    /// The head record is not yet published whole: left queued.
+    Incomplete,
+}
+
+/// How a `drain_gmc` ended, for a caller that waits on a condition between drains.
+#[derive(Default)]
+struct DrainOut {
+    /// Status records taken from the queue.
+    records: u32,
+    /// The drain ended on an empty queue (not on a record still being published, nor on its deadline).
+    empty: bool,
+}
+
 /// The payload of the status record `recv_gmc` left in `elem`: its logical length is the element header's
 /// size (offset 4, checked against `ELEMENT_HDR_BYTES..=ELEMENT_SIZE_MAX` by `receive_status`) less the header,
 /// so classifying it does not read bytes of an earlier, longer record.
@@ -4082,11 +4101,11 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `GspMsgQueueReceiveStatus` into the element scratch: `Ok(Some(nvdm type))`, `Ok(None)` when empty or when the
-    /// head record is not yet published whole (`msgq_gmc::peek_status`: left queued, read once complete, so the
-    /// reference's retirement of a record's declared elements never passes ones it did not read).
+    /// `GspMsgQueueReceiveStatus` into the element scratch: a record (its NVDM type), an empty queue, or a head record
+    /// not yet published whole (`msgq_gmc::peek_status`: left queued, read once complete, so the reference's
+    /// retirement of a record's declared elements never passes ones it did not read).
     #[inline(never)]
-    fn recv_gmc(&mut self) -> Result<Option<u8>, i32> {
+    fn recv_gmc(&mut self) -> Result<GmcRx, i32> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let mut mem = ShmMem {
@@ -4095,9 +4114,14 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = match msgq_gmc::peek_status(&mut self.mq, &mut BarRegs(self.regs), &mut mem) {
-            Ok(msgq_gmc::StatusPeek::Empty) => return Ok(None),
-            Ok(msgq_gmc::StatusPeek::Incomplete) => {
+        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut BarRegs(self.regs), &mut mem, elem);
+        match r {
+            Ok(msgq_gmc::Received::Record(t)) => {
+                self.gmc_rx_stalls = 0;
+                Ok(GmcRx::Record(t))
+            }
+            Ok(msgq_gmc::Received::Empty) => Ok(GmcRx::Empty),
+            Ok(msgq_gmc::Received::Incomplete) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
                 if self.gmc_rx_stalls == 0 {
                     self.note(
@@ -4109,67 +4133,65 @@ impl Ga10xGsp {
                     );
                 }
                 self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
-                return Ok(None);
+                Ok(GmcRx::Incomplete)
             }
-            Ok(msgq_gmc::StatusPeek::Ready) => {
-                msgq_gmc::receive_status(&mut self.mq, &mut BarRegs(self.regs), &mut mem, elem)
+            Err(msgq_gmc::QueueError::Memory) => {
+                // nothing consumed: the record stays queued. Logged once until a record is read again.
+                if self.gmc_rx_stalls == 0 {
+                    self.error(
+                        b"gmc: status queue: shared memory read failed (not logged again until a read succeeds)\0",
+                        0,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
+                Err(EIO)
             }
-            Err(e) => Err(e),
-        };
-        if r == Err(msgq_gmc::QueueError::Memory) {
-            // nothing consumed: the record stays queued. Logged once until a record is read again.
-            if self.gmc_rx_stalls == 0 {
+            Err(e) => {
+                // a failed retirement may leave the head record queued: it counts against the deferred passes
+                if e == msgq_gmc::QueueError::Generic {
+                    self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
+                }
                 self.error(
-                    b"gmc: status queue: shared memory read failed (not logged again until a read succeeds)\0",
-                    0,
+                    b"gmc: status queue receive (NV_STATUS)\0",
+                    u64::from(e.nv_status()),
                     0,
                     0,
                     0,
                 );
+                Err(EIO)
             }
-            self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
-            return Err(EIO);
         }
-        match r {
-            Ok(Some(_)) => self.gmc_rx_stalls = 0,
-            // the retirement failed: the head record may still be queued, so it counts against the deferred passes
-            Err(msgq_gmc::QueueError::Generic) => {
-                self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1)
-            }
-            _ => {}
-        }
-        r.map_err(|e| {
-            self.error(
-                b"gmc: status queue receive (NV_STATUS)\0",
-                u64::from(e.nv_status()),
-                0,
-                0,
-                0,
-            );
-            EIO
-        })
     }
 
     /// `_kgspRpcDrainEvents` / `_kgspRpcDrainOneEvent`: handles records until the queue is empty or `end` (ns) has
     /// passed (`Ok(false)`), or the awaited one is in the element scratch (`Ok(true)`). `expected` is an RM RPC
-    /// function or a GMCAPI command ID (`u32::MAX`: none). `records` counts the status records taken from the queue.
+    /// function or a GMCAPI command ID (`u32::MAX`: none). `out` counts the status records taken from the queue and
+    /// says whether the drain ended on an empty queue (not on a record still being published, nor on `end`).
     #[inline(never)]
     fn drain_gmc(
         &mut self,
         expected: u32,
         seq: u32,
         end: u64,
-        records: &mut u32,
+        out: &mut DrainOut,
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
         loop {
             if now_ns() > end {
                 return Ok(false);
             }
-            let Some(t) = self.recv_gmc()? else {
-                return Ok(false);
+            let t = match self.recv_gmc()? {
+                GmcRx::Record(t) => t,
+                GmcRx::Empty => {
+                    out.empty = true;
+                    return Ok(false);
+                }
+                GmcRx::Incomplete => return Ok(false),
             };
-            *records = records.saturating_add(1);
+            out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
@@ -4583,7 +4605,7 @@ impl Ga10xGsp {
                 nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT,
                 seq,
                 end,
-                &mut 0,
+                &mut DrainOut::default(),
             ) {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -4729,13 +4751,14 @@ impl Ga10xGsp {
         // gpuRpcConditionWait -> kgspRecvPoll: each round drains the status queue, then checks the condition. GSP-RM
         // that posts EXEC_HS_BINARY and suspends to wait for it sets the same mailbox bit, and must get its binary run
         // first. GSP-RM posts its events before it sets the bit, so the bit is sampled before the drain, and the wait
-        // ends only when it was set before a drain that found the queue empty: every event posted before the bit has
-        // then been handled, and none of them (an HS binary run) has woken GSP-RM again since the sample.
+        // ends only when it was set before a drain that took no record and ended on an empty queue (not on a record
+        // still being published, nor on the deadline): every event posted before the bit has then been handled, and
+        // none of them (an HS binary run) has woken GSP-RM again since the sample.
         let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
         loop {
             let suspended = self.gsp_suspended();
-            let mut records = 0u32;
-            match self.drain_gmc(u32::MAX, 0, end, &mut records) {
+            let mut out = DrainOut::default();
+            match self.drain_gmc(u32::MAX, 0, end, &mut out) {
                 Ok(_) => {}
                 Err(e) => {
                     self.error(
@@ -4748,7 +4771,7 @@ impl Ga10xGsp {
                     break;
                 }
             };
-            if suspended && records == 0 {
+            if suspended && out.records == 0 && out.empty {
                 self.note(
                     b"gmc: GSP-RM suspended (mailbox0)\0",
                     u64::from(self.frd(GSP, 0x040)),
