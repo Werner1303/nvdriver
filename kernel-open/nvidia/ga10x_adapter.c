@@ -13,6 +13,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
+#include <linux/version.h>
 #include <linux/vgaarb.h>
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
@@ -65,15 +66,27 @@ const char *nv_rs_ga10x_gsp_rm(void)
 }
 
 /* Whether a firmware file (path below the firmware directory, NUL-terminated) is installed, for
- * ga10x_gsp_rm=auto: looked up in the default firmware search directories without loading it. */
+ * ga10x_gsp_rm=auto: looked up in the default firmware search directories without loading it, as the file itself
+ * or in a compressed form request_firmware() of this kernel decompresses (.zst with CONFIG_FW_LOADER_COMPRESS_ZSTD,
+ * .xz with CONFIG_FW_LOADER_COMPRESS_XZ, or with CONFIG_FW_LOADER_COMPRESS before 5.19, which meant XZ only). */
 bool nv_rs_firmware_installed(const u8 *name);
 bool nv_rs_firmware_installed(const u8 *name)
 {
     static const char *const dirs[] = { "/lib/firmware/updates", "/lib/firmware", "/usr/lib/firmware" };
+    static const char *const suffixes[] = {
+        "",
+#if defined(CONFIG_FW_LOADER_COMPRESS_ZSTD)
+        ".zst",
+#endif
+#if defined(CONFIG_FW_LOADER_COMPRESS_XZ) || \
+    (defined(CONFIG_FW_LOADER_COMPRESS) && LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0))
+        ".xz",
+#endif
+    };
     char *full;
     struct path path;
     bool found = false;
-    size_t i;
+    size_t i, j;
 
     if (!name || !name[0])
         return false;
@@ -81,11 +94,13 @@ bool nv_rs_firmware_installed(const u8 *name)
     if (!full)
         return false;
     for (i = 0; i < ARRAY_SIZE(dirs) && !found; i++) {
-        if (snprintf(full, PATH_MAX, "%s/%s", dirs[i], (const char *)name) >= PATH_MAX)
-            continue;
-        if (kern_path(full, LOOKUP_FOLLOW, &path) == 0) {
-            found = d_is_reg(path.dentry);
-            path_put(&path);
+        for (j = 0; j < ARRAY_SIZE(suffixes) && !found; j++) {
+            if (snprintf(full, PATH_MAX, "%s/%s%s", dirs[i], (const char *)name, suffixes[j]) >= PATH_MAX)
+                continue;
+            if (kern_path(full, LOOKUP_FOLLOW, &path) == 0) {
+                found = d_is_reg(path.dentry);
+                path_put(&path);
+            }
         }
     }
     kfree(full);
