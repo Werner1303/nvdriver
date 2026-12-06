@@ -6859,13 +6859,13 @@ int nv_rs_rmapi_node_init(void)
             else if (sel == -1)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "
                         "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "
-                        "driver version follows driver_version (auto: gsp_abi). To add a profile, follow \"Adding a "
+                        "driver version follows driver_version (auto: the booted GSP-RM release). To add a profile, follow \"Adding a "
                         "release\" in docs/DRIVER_PROFILES.md\n", want);
             else if (sel == -2)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
                         "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); GA10x keeps GSP-RM firmware "
                         "580.178.04 (580.196.07 with driver_version=580.196.07), and the reported driver version "
-                        "follows driver_version (auto: gsp_abi)\n");
+                        "follows driver_version (auto: the booted GSP-RM release)\n");
         }
 #endif
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
