@@ -6857,12 +6857,15 @@ int nv_rs_rmapi_node_init(void)
                 pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
                         nv_rs_profile_version, open_items, nv_rs_profile_version);
             else if (sel == -1)
-                pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; keeping 580.178.04. "
-                        "Add one with: python3 tools/driver_profile.py add --ogkm <open-gpu-kernel-modules@release> "
-                        "--run NVIDIA-Linux-x86_64-<release>.run (docs/DRIVER_PROFILES.md)\n", want);
+                pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "
+                        "GSP-RM firmware 580.178.04 (580.196.07 with driver_version=580.196.07), and the reported "
+                        "driver version follows driver_version (auto: gsp_abi). To add a profile, follow \"Adding a "
+                        "release\" in docs/DRIVER_PROFILES.md\n", want);
             else if (sel == -2)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
-                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); keeping 580.178.04\n");
+                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); GA10x keeps GSP-RM firmware "
+                        "580.178.04 (580.196.07 with driver_version=580.196.07), and the reported driver version "
+                        "follows driver_version (auto: gsp_abi)\n");
         }
 #endif
         nv_rs_rmapi_set_strict_version_check(strict_version_check);
