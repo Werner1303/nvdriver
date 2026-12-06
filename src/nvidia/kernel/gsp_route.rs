@@ -1046,7 +1046,9 @@ pub(crate) fn pre(
         return None;
     }
     let g = ga10x::get(m.gpu)?;
-    if g.gmc() {
+    // the host-only controls below (`gsp_host_side_control`) stay on nvdriver's host Node on the GMCAPI path too:
+    // 0x2080_8165 has bit 15 set, so the GSS-legacy rule of `pass_through_gmc` would otherwise send it to GSP-RM
+    if g.gmc() && !nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         if let Some(st) = pass_through_gmc(g, m.class, client, object, cmd, params) {
             wr(top, 28, st);
             return Some(0);
