@@ -1959,6 +1959,10 @@ pub(crate) fn pre(
     }
     // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
     if !g.gmc() {
+        if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len()) {
+            wr(top, 28, ST_NOT_SUPPORTED);
+            return Some(0);
+        }
         if let Some(target_len) =
             nv_rs_core::rmapi::r620_translate::target_580_size(cmd, params.len())
         {
