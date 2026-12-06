@@ -68,12 +68,21 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// A driver profile's GSP-RM boot of a GPU is tried once until it is confirmed over: after a failed boot later opens of
 /// that GPU are refused instead of booting GSP-RM again on it; a GPU whose GSP-RM was stopped cleanly (`end`: falcons
 /// and DMA confirmed stopped, nothing left to restore, e.g. for suspend or RTD3) is re-armed, so the open after resume
-/// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before `ga10x_gsp::boot`). Other GPUs keep their own attempt. Each entry is `gpu_id + 1` of a GPU that was tried (0: free).
-static GMC_TRIED: [AtomicU32; MAX_GPUS] = [const { AtomicU32::new(0) }; MAX_GPUS];
+/// boots it again, and so is one whose open failed before GSP-RM's boot started (an allocation before `ga10x_gsp::boot`). Other GPUs keep their own attempt. Each entry is [`gmc_key`] of a GPU that was tried (0: free): its PCI
+/// address and its PCIe device serial number, so another card later found at the same address is a GPU of its own
+/// (a card without a serial number cannot be told apart and stays refused). The slot quarantine is separate and is
+/// not touched here.
+static GMC_TRIED: [AtomicU64; MAX_GPUS] = [const { AtomicU64::new(0) }; MAX_GPUS];
 
-/// Records the first GMCAPI boot of `gpu_id`; `true` when it was tried already (or no entry is left to record it).
-fn gmc_tried_before(gpu_id: u32) -> bool {
-    let key = gpu_id.wrapping_add(1);
+/// `gpu_id + 1` in the high half (never 0), the device serial number folded into the low half.
+fn gmc_key(gpu_id: u32, dsn: u64) -> u64 {
+    ((u64::from(gpu_id) + 1) << 32) | ((dsn ^ (dsn >> 32)) & 0xffff_ffff)
+}
+
+/// Records the first GMCAPI boot of the GPU at `gpu_id` with serial number `dsn`; `true` when it was tried already
+/// (or no entry is left to record it).
+fn gmc_tried_before(gpu_id: u32, dsn: u64) -> bool {
+    let key = gmc_key(gpu_id, dsn);
     if GMC_TRIED.iter().any(|t| t.load(Ordering::Acquire) == key) {
         return true;
     }
@@ -90,9 +99,12 @@ fn gmc_tried_before(gpu_id: u32) -> bool {
 
 /// A clean stop of `gpu_id`'s GMCAPI GSP-RM (see [`GMC_TRIED`]): its next open may boot it again.
 fn gmc_rearm(gpu_id: u32) {
-    let key = gpu_id.wrapping_add(1);
+    let high = u64::from(gpu_id) + 1;
     for t in GMC_TRIED.iter() {
-        let _ = t.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+        let v = t.load(Ordering::Acquire);
+        if v >> 32 == high {
+            let _ = t.compare_exchange(v, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
     }
 }
 
@@ -1646,7 +1658,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     }
     // recorded only here, once every check that refuses without touching the GPU has passed: an open refused
     // above (quarantine, no slot, a racing boot) does not use up the GPU's one GMCAPI boot
-    if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id) {
+    if ga10x_gsp::gmc_active() && gmc_tried_before(gpu_id, cur_dsn) {
         slot.state.store(FREE, Ordering::Release);
         ga10x_gsp::note(
             pci,
