@@ -696,6 +696,14 @@ impl Ga10xGsp {
         self.regs.rd(b + o)
     }
 
+    /// `MAILBOX0 & 0x80000000` (LIBOS_INTERRUPT_PROCESSOR_SUSPENDED) from a read that succeeded: a failed BAR0 read
+    /// or an all-ones word (a GPU off the bus) does not confirm suspension.
+    fn gsp_suspended(&self) -> bool {
+        let mut v = u32::MAX;
+        let st = unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(GSP + 0x040), &mut v) };
+        st == 0 && v != u32::MAX && v & 0x8000_0000 != 0
+    }
+
     fn fmask(&self, b: u32, o: u32, m: u32, v: u32) {
         self.regs.mask(b + o, m, v);
     }
@@ -3959,7 +3967,7 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     }
     fn wait_processor_suspend(&mut self) -> Result<(), u32> {
         let g = &*self.0;
-        if poll_sleep(GPU_TIMEOUT_US, || g.frd(GSP, 0x040) & 0x8000_0000 != 0) {
+        if poll_sleep(GPU_TIMEOUT_US, || g.gsp_suspended()) {
             Ok(())
         } else {
             Err(NV_ERR_TIMEOUT)
@@ -4710,7 +4718,7 @@ impl Ga10xGsp {
         // then been handled, and none of them (an HS binary run) has woken GSP-RM again since the sample.
         let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
         loop {
-            let suspended = self.frd(GSP, 0x040) & 0x8000_0000 != 0;
+            let suspended = self.gsp_suspended();
             let mut records = 0u32;
             match self.drain_gmc(u32::MAX, 0, end, &mut records) {
                 Ok(_) => {}
