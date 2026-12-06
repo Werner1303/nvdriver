@@ -587,10 +587,11 @@ pub(crate) struct Ga10xGsp {
     dma: LinuxDma,
     dma_open: bool,
     bus_master: bool,
-    /// Set in `boot` right before its first step that can start firmware on a falcon (the FSP COT, the FMC
-    /// BootROM handshake, or the AD10x scrubber / FWSEC-FRTS / booter-load): a failure before it (a firmware file
-    /// missing or refused, LibOS / WPR2 / WPR-meta setup) started nothing on the GPU's falcons, so it is no boot
-    /// attempt.
+    /// Set right before the boot's first step that can start firmware on a falcon, once that step's fallible
+    /// preparation has succeeded: the FSP COT send, the FMC BootROM reset, the AD10x scrubber run, the FWSEC-FRTS
+    /// run, or the GSP reset into RISC-V before booter-load. A failure before it (a firmware file missing or refused,
+    /// an image that does not build, LibOS / WPR2 / WPR-meta setup) started nothing on the GPU's falcons, so it is no
+    /// boot attempt.
     launch_reached: bool,
     pub layout: fw::FbLayout,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
@@ -2743,6 +2744,7 @@ impl Ga10xGsp {
             self.bus_master = true;
         }
         self.frts_started = true;
+        self.launch_reached = true;
         let r = (|| -> Result<(), i32> {
             let (m0, m1) = self.run(3, GSP, 0, None)?;
             // the Turing FWSEC gets and returns no mailbox (kgspExecuteFwsec_TU102)
@@ -3095,6 +3097,7 @@ impl Ga10xGsp {
         let build_res = self.booter_build_from_blob(3, blob, true);
         unsafe { nv_rs_firmware_release(handle) };
         build_res?;
+        self.launch_reached = true;
         let run_res = self.run(3, SEC2, 0, Some(0));
         self.frts.buf.free(&mut self.dma);
         let (m0, m1) = run_res?;
@@ -3138,6 +3141,7 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         self.frts_started = true;
+        self.launch_reached = true;
         fsp::send(&mut io, packet.get()).map_err(|_| EINVAL)?;
         let mut reply = Ok(None);
         poll_sleep(5_000_000, || {
@@ -3396,14 +3400,13 @@ impl Ga10xGsp {
                 );
             }
         }
-        // from here on every branch may start firmware on a falcon (FSP COT, FMC BootROM, scrubber / FWSEC-FRTS /
-        // booter-load): a failure after this point counts as a boot attempt
-        self.launch_reached = true;
+        // each branch sets launch_reached at its first step that can start firmware on a falcon
         if fsp::boots_through_fsp(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
             // Hopper (GH100) & Blackwell (GB10x/GB20x): FMC BootROM handshake (`_nv041419rm` / `_nv041222rm`).
             let mut io = PciRegIo(self.pci);
+            self.launch_reached = true;
             nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).map_err(|_| EIO)?;
             let args = nv_rs_core::gpu::gsp_boot::GspRiscvBootstrapArgs {
                 class: nv_rs_core::gpu::gsp_boot::GspBootstrapClass::Gh100Blackwell,
@@ -3446,6 +3449,7 @@ impl Ga10xGsp {
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
+            self.launch_reached = true;
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
                 e
