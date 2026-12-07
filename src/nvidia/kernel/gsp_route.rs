@@ -2921,8 +2921,13 @@ fn map_dma_ga10x_no_flush(
             // whose address the GPU ignores. An explicit or virtual kind override that resolves
             // to any other kind would map physical VRAM page 0, which the caller does not own.
             if empty_backing
-                && nv_rs_core::rmapi::memory::resolve_mapping_pte_kind(true, 0, 0, false, pte_kind, 0)
-                    != Ok(kind)
+                && !nv_rs_core::rmapi::memory::empty_backing_kind_ok(
+                    true,
+                    flags,
+                    kind_override,
+                    pte_kind,
+                    dma_pte_kind,
+                )
             {
                 return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             }
