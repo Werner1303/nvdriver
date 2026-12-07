@@ -1641,7 +1641,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let pte_adjust = eff_offset & 0xfff;
         let mem_off_aligned = eff_offset & !0xfff;
-        let Some(mem) = self.classes.memory.find(client, mem_h) else {
+        let Some(mem) = self
+            .classes
+            .memory
+            .find(client, mem_h)
+            .or_else(|| self.compute_mmio_object(client, handle, mem_h, dma_gpu))
+        else {
             return status::INVALID_OBJECT_HANDLE;
         };
         let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
@@ -1855,7 +1860,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rollback_va_table(self);
                 return st;
             }
-            if !self.classes.memory.pin_export(phys_gpu, backing) {
+            // A zero-byte backing (a compute object's MMIO page) holds no memory to pin.
+            if !memory::backing_is_empty(backing)
+                && !self.classes.memory.pin_export(phys_gpu, backing)
+            {
                 self.classes.cancel_dma_map(client, dma, va_aligned);
                 rollback_va_table(self);
                 return status::INSUFFICIENT_RESOURCES;
@@ -1889,6 +1897,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             dma_va_slot,
         };
         self.finish_map_memory_dma(os, engine, top, &plan)
+    }
+
+    /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
+    /// (`*_COMPUTE_A/B`, class `0x??c0` from Volta on), as `kgrobjSetComputeMmio` and
+    /// `kgrobjGetMemInterMapParams` (580.178.04 `kernel_graphics_object.c`) allow: one 4 KiB
+    /// page of kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video
+    /// memory, so its backing has zero bytes and nothing is pinned, scrubbed or released for
+    /// it. `None` for every other handle, which keeps `INVALID_OBJECT_HANDLE`.
+    pub fn compute_mmio_object(
+        &self,
+        client: u32,
+        handle: u32,
+        mem_h: u32,
+        dma_gpu: Option<u32>,
+    ) -> Option<memory::Object> {
+        if mem_h != handle {
+            return None;
+        }
+        let object = self.server.object(client, handle)?;
+        if !channel::is_compute_mmio_class(object.class) {
+            return None;
+        }
+        let gpu = dma_gpu.or_else(|| {
+            self.classes
+                .find(client, handle)
+                .and_then(|e| (e.gpu_id != 0).then_some(e.gpu_id))
+        })?;
+        Some(memory::Object {
+            client,
+            handle,
+            gpu,
+            size: memory::COMPUTE_MMIO_BYTES,
+            backing: Backing::Video {
+                offset: 0,
+                bytes: 0,
+                page: memory::COMPUTE_MMIO_BYTES,
+                pte_kind: memory::KIND_SMSKED_MESSAGE_VOLTA,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: true,
+        })
     }
 
     #[inline(never)]

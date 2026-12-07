@@ -2518,6 +2518,18 @@ impl<A: RmAlloc> Default for Table<A> {
 
 /// Canonical identity check for whether two memory objects share the same underlying
 /// OS pages, pinned user range, or GPU VRAM extent.
+/// Bytes of a compute object's MMIO mapping (`RM_PAGE_SIZE` in `kgrobjSetComputeMmio`).
+pub const COMPUTE_MMIO_BYTES: u64 = 0x1000;
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` in the Volta numbering the mapping path translates
+/// (`0xca`, `0x0f` from Turing on, see [`resolve_mapping_pte_kind`]).
+pub const KIND_SMSKED_MESSAGE_VOLTA: u8 = 0xca;
+
+/// True for a video backing of zero bytes: it names no frames, so there is nothing to pin,
+/// scrub or release (a compute object's MMIO page).
+pub const fn backing_is_empty(backing: Backing) -> bool {
+    matches!(backing, Backing::Video { bytes: 0, .. })
+}
+
 pub fn backing_shares_resource(gpu_a: u32, a: Backing, gpu_b: u32, b: Backing) -> bool {
     match (a, b) {
         (Backing::System { pages: pa, .. }, Backing::System { pages: pb, .. }) => {

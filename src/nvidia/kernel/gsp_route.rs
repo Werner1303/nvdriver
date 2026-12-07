@@ -2799,7 +2799,12 @@ fn map_dma_ga10x_no_flush(
     let Some(mem_offset) = mem_offset.checked_add(ctx_off) else {
         return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
-    let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
+    let Some(mem) = node
+        .classes
+        .memory
+        .find(client, resolved_mem)
+        .or_else(|| node.compute_mmio_object(client, h_mem, resolved_mem, Some(map_gpu)))
+    else {
         return Err((ST_INVALID_ARGUMENT, None, false, true));
     };
     if mem_offset > mem.size {
@@ -2911,32 +2916,51 @@ fn map_dma_ga10x_no_flush(
             ) else {
                 return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
-            let visit_res = node.classes.memory.visit_video_range(
-                &mem,
-                aligned_off,
-                map_len,
-                |delta, phys, chunk| {
-                    if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
-                        return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+            // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
+            // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
+            let visit_res = if nv_rs_core::rmapi::memory::backing_is_empty(mem.backing) {
+                match g
+                    .mem
+                    .map4k_range_vram_flags_tracked(root, va, 0, pages_n, kind, read_only, volatile)
+                {
+                    Ok(()) => {
+                        mapped_pages = pages_n;
+                        written_pages = pages_n;
+                        Ok(())
                     }
-                    let chunk_pages = chunk.div_ceil(0x1000);
-                    if let Err((_, partial)) = g.mem.map4k_range_vram_flags_tracked(
-                        root,
-                        va + delta,
-                        phys,
-                        chunk_pages,
-                        kind,
-                        read_only,
-                        volatile,
-                    ) {
-                        written_pages = mapped_pages.saturating_add(partial);
-                        return Err(nv_rs_abi::NvStatus(ST_NO_MEMORY));
+                    Err((_, partial)) => {
+                        written_pages = partial;
+                        Err(nv_rs_abi::NvStatus(ST_NO_MEMORY))
                     }
-                    mapped_pages = mapped_pages.saturating_add(chunk_pages);
-                    written_pages = mapped_pages;
-                    Ok(())
-                },
-            );
+                }
+            } else {
+                node.classes.memory.visit_video_range(
+                    &mem,
+                    aligned_off,
+                    map_len,
+                    |delta, phys, chunk| {
+                        if (delta & 0xfff) != 0 || (phys & 0xfff) != 0 {
+                            return Err(nv_rs_abi::NvStatus(ST_INVALID_ARGUMENT));
+                        }
+                        let chunk_pages = chunk.div_ceil(0x1000);
+                        if let Err((_, partial)) = g.mem.map4k_range_vram_flags_tracked(
+                            root,
+                            va + delta,
+                            phys,
+                            chunk_pages,
+                            kind,
+                            read_only,
+                            volatile,
+                        ) {
+                            written_pages = mapped_pages.saturating_add(partial);
+                            return Err(nv_rs_abi::NvStatus(ST_NO_MEMORY));
+                        }
+                        mapped_pages = mapped_pages.saturating_add(chunk_pages);
+                        written_pages = mapped_pages;
+                        Ok(())
+                    },
+                )
+            };
             visit_res.map_err(|st| st.0)
         }
         nv_rs_core::rmapi::memory::Backing::System {
@@ -3077,7 +3101,9 @@ fn post_map_memory_dma(
     let pending = node.pending_post_dma_map_info();
     let has_pending = pending.is_some();
     let (resolved_mem, _) = node.classes.resolve_memory_with_offset(client, h_mem);
-    let Some(mem) = node.classes.memory.find(client, resolved_mem) else {
+    let Some(mem) = node.classes.memory.find(client, resolved_mem).or_else(|| {
+        node.compute_mmio_object(client, h_mem, resolved_mem, pending.map(|(gpu, _)| gpu))
+    }) else {
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         return if has_pending {
             Some(ST_INVALID_STATE)
