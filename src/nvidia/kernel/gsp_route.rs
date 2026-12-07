@@ -7282,7 +7282,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     status(r)
 }
 
-/// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted with GSP-RM 615: the RM API node's buffer for the GPU (made
+/// `gpuCreateRusdMemory_IMPL` for a GA10x GPU just booted with GSP-RM 580 or 615: the RM API node's buffer for the GPU (made
 /// at the first boot, kept across GSP-RM restarts), handed to GSP-RM (`gpuRusdInitPhysical_KERNEL`, 0x2080_0afe with
 /// the page's DMA address, `memdescGetPhysAddr(AT_GPU)`), then the initial poll request. Failures are logged and
 /// leave the GPU without RUSD data, as the stock init path ignores them.
@@ -7292,7 +7292,10 @@ pub(crate) fn rusd_link(
     os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
     g: &mut Ga10xGpu,
 ) {
-    if !g.gmc() || g.rusd_linked {
+    // GSP-RM 580.178.04 takes the same INIT_USER_SHARED_DATA (0x2080_0afe) and SET_DATA_POLL (0x2080_0aff)
+    // controls with the same parameter layout (`ctrl2080internal.h`), and its NV00DE_SHARED_DATA (2608 bytes)
+    // fits the buffer, so the 580 path links it too.
+    if g.rusd_linked {
         return;
     }
     let gpu = g.gpu_id;
