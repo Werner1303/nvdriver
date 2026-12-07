@@ -2916,9 +2916,19 @@ fn map_dma_ga10x_no_flush(
             ) else {
                 return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
             };
+            let empty_backing = nv_rs_core::rmapi::memory::backing_is_empty(mem.backing);
+            // An empty backing names no frames, so its only valid PTE is the SMSKED_MESSAGE kind
+            // whose address the GPU ignores. An explicit or virtual kind override that resolves
+            // to any other kind would map physical VRAM page 0, which the caller does not own.
+            if empty_backing
+                && nv_rs_core::rmapi::memory::resolve_mapping_pte_kind(true, 0, 0, false, pte_kind, 0)
+                    != Ok(kind)
+            {
+                return Err((ST_INVALID_ARGUMENT, Some(binding), false, true));
+            }
             // A compute object's MMIO page owns no frames: one SMSKED_MESSAGE PTE whose address
             // the GPU ignores (`kgrobjSetComputeMmio` describes it at `chid * 4 KiB`).
-            let visit_res = if nv_rs_core::rmapi::memory::backing_is_empty(mem.backing) {
+            let visit_res = if empty_backing {
                 match g
                     .mem
                     .map4k_range_vram_flags_tracked(root, va, 0, pages_n, kind, read_only, volatile)
